@@ -1,0 +1,441 @@
+name: 🦀 RustDesk Mac Session
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: 'Session duration (hours)'
+        required: true
+        default: '2'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+      macos_version:
+        description: 'macOS version'
+        required: true
+        default: '14'
+        type: choice
+        options:
+          - '14'
+          - '15'
+          - '26'
+          - '26-intel'
+          - '27'
+      runner_size:
+        description: 'Runner size (standard=Free/Pro, large/xlarge=Team/Enterprise)'
+        required: true
+        default: 'standard'
+        type: choice
+        options:
+          - 'standard'
+          - 'large'
+          - 'xlarge'
+      unique_ip:
+        description: 'Ensure unique IP via Cloudflare WARP VPN (ignored when OpenWrt exit is on)'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      openwrt_exit:
+        description: 'Boot OpenWrt as the Mac router (Safari/BlackBird use 127.0.0.1:13128; egress = native Azure IP)'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      gcp_egress:
+        description: 'Route OpenWrt through WireGuard to GCP Brazil instead of the native Azure IP'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      gcp_geo:
+        description: 'Which GCP egress region to use (br=Brazil, us=USA Ashburn)'
+        required: true
+        default: 'br'
+        type: choice
+        options:
+          - 'br'
+          - 'us'
+
+env:
+  SESSION_DURATION: ${{ github.event.inputs.duration }}
+
+jobs:
+  mac-rustdesk-session:
+    name: 🦀 Mac RustDesk Session (macOS ${{ github.event.inputs.macos_version }})
+    runs-on: ${{ github.event.inputs.macos_version == '27' && 'xcode-27' || github.event.inputs.runner_size == 'xlarge' && format('macos-{0}-xlarge', github.event.inputs.macos_version) || github.event.inputs.runner_size == 'large' && format('macos-{0}-large', github.event.inputs.macos_version) || format('macos-{0}', github.event.inputs.macos_version) }}
+    timeout-minutes: 370
+    
+    steps:
+      - name: 📥 Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 📦 Restore IP History Cache
+        uses: actions/cache@v4
+        with:
+          path: .ip-history.json
+          key: ip-history-${{ github.repository_owner }}
+          restore-keys: |
+            ip-history-
+
+      - name: ⚡ Restore Infra & OpenWrt Cache
+        id: infra-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/cache
+          key: infra-${{ runner.os }}-${{ runner.arch }}-owrt24.10.0-rd1.5.3-v3
+          restore-keys: |
+            infra-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: 🌐 Detect and Track IP
+        run: |
+          chmod +x scripts/ip-manager.sh
+          ./scripts/ip-manager.sh
+
+      - name: 🔒 Setup Unique IP (Cloudflare WARP)
+        if: github.event.inputs.unique_ip == 'true' && github.event.inputs.openwrt_exit != 'true'
+        run: |
+          chmod +x scripts/setup-warp.sh
+          ./scripts/setup-warp.sh
+
+      - name: 🔐 Create Admin User for GUI Authentication
+        run: |
+          # Create a new admin user that will appear in Users & Groups
+          ADMIN_USER="yourname"
+          echo "MAC_USER=${ADMIN_USER}" >> $GITHUB_ENV
+          
+          # Generate a secure password
+          MAC_PASSWORD=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 12)
+          
+          # Mask password in logs
+          echo "::add-mask::${MAC_PASSWORD}"
+          echo "MAC_PASSWORD=${MAC_PASSWORD}" >> $GITHUB_ENV
+          
+          echo "👤 Creating admin user: ${ADMIN_USER}"
+          
+          # Check if user already exists
+          if id "${ADMIN_USER}" &>/dev/null; then
+            echo "User ${ADMIN_USER} already exists, setting password..."
+            sudo dscl . -passwd /Users/${ADMIN_USER} "" "${MAC_PASSWORD}" 2>/dev/null || \
+            sudo sysadminctl -resetPasswordFor "${ADMIN_USER}" -newPassword "${MAC_PASSWORD}" 2>/dev/null || true
+          else
+            # Find a free UID (starting from 501 for regular users)
+            LAST_UID=$(dscl . -list /Users UniqueID | awk '{print $2}' | sort -n | tail -1)
+            NEW_UID=$((LAST_UID + 1))
+            
+            echo "   Creating user with UID: ${NEW_UID}"
+            
+            # Create the user
+            sudo dscl . -create /Users/${ADMIN_USER}
+            sudo dscl . -create /Users/${ADMIN_USER} UserShell /bin/zsh
+            sudo dscl . -create /Users/${ADMIN_USER} RealName "Your Name"
+            sudo dscl . -create /Users/${ADMIN_USER} UniqueID ${NEW_UID}
+            sudo dscl . -create /Users/${ADMIN_USER} PrimaryGroupID 20
+            sudo dscl . -create /Users/${ADMIN_USER} NFSHomeDirectory /Users/${ADMIN_USER}
+            
+            # Set password
+            sudo dscl . -passwd /Users/${ADMIN_USER} "${MAC_PASSWORD}"
+            
+            # Add to admin group
+            sudo dseditgroup -o edit -a ${ADMIN_USER} -t user admin
+            
+            # Create home directory
+            sudo createhomedir -c -u ${ADMIN_USER} 2>/dev/null || sudo mkdir -p /Users/${ADMIN_USER}
+            sudo chown -R ${ADMIN_USER}:staff /Users/${ADMIN_USER} 2>/dev/null || true
+          fi
+          
+          # Verify user was created and is admin
+          if id "${ADMIN_USER}" &>/dev/null; then
+            echo "✅ User ${ADMIN_USER} created successfully"
+            if dseditgroup -o checkmember -m "${ADMIN_USER}" admin 2>/dev/null; then
+              echo "✅ User ${ADMIN_USER} is an admin"
+            fi
+          else
+            echo "❌ Failed to create user"
+          fi
+          
+          echo ""
+          echo "   Use these credentials for System Settings:"
+          echo "   User: ${ADMIN_USER}"
+          echo "   Password: (in artifact file)"
+
+      - name: 📊 System Information
+        run: |
+          chmod +x scripts/system-info.sh
+          ./scripts/system-info.sh
+
+      - name: 🎮 Install Parsec (for optional manual use)
+        run: |
+          chmod +x scripts/install-parsec.sh
+          ./scripts/install-parsec.sh
+
+      - name: 🔐 Install BlackBird Browser (anti-detect, preinstalled)
+        run: |
+          chmod +x scripts/setup-blackbird.sh
+          ./scripts/setup-blackbird.sh
+
+      - name: 🦀 Setup RustDesk
+        id: rustdesk
+        run: |
+          chmod +x scripts/setup-rustdesk.sh
+          
+          # Generate secure password
+          RUSTDESK_PASSWORD=$(openssl rand -base64 12 | tr -dc 'a-zA-Z0-9' | head -c 12)
+          
+          # Mask password in GitHub Actions logs
+          echo "::add-mask::${RUSTDESK_PASSWORD}"
+          
+          # Save as environment variable (masked)
+          echo "RUSTDESK_PASSWORD=${RUSTDESK_PASSWORD}" >> $GITHUB_ENV
+          
+          # Export and run
+          export RUSTDESK_PASSWORD
+          ./scripts/setup-rustdesk.sh
+
+      - name: 🔑 Get RustDesk ID
+        id: get_id
+        run: |
+          if [ -n "${RUSTDESK_ID:-}" ] && [ "${RUSTDESK_ID}" != "Check_Logs" ]; then
+            echo "✅ RustDesk ID (ready): ${RUSTDESK_ID}"
+            exit 0
+          fi
+
+          RUSTDESK_CLI="/Applications/RustDesk.app/Contents/MacOS/RustDesk"
+          [ -x "$RUSTDESK_CLI" ] || RUSTDESK_CLI="/Applications/RustDesk.app/Contents/MacOS/rustdesk"
+          if [ -f "$RUSTDESK_CLI" ]; then
+            RUSTDESK_ID=""
+            for _i in $(seq 1 8); do
+              RUSTDESK_ID=$("$RUSTDESK_CLI" --get-id 2>/dev/null || echo "")
+              [ -n "$RUSTDESK_ID" ] && break
+              sleep 1
+            done
+            if [ -z "$RUSTDESK_ID" ]; then
+              CONFIG_DIR="$HOME/Library/Preferences/com.carriez.RustDesk"
+              RUSTDESK_ID=$(cat "${CONFIG_DIR}/id" 2>/dev/null || cat "$HOME/Library/Application Support/RustDesk/id" 2>/dev/null || echo "")
+            fi
+            if [ -n "$RUSTDESK_ID" ]; then
+              echo "RUSTDESK_ID=${RUSTDESK_ID}" >> $GITHUB_ENV
+              echo "✅ RustDesk ID: ${RUSTDESK_ID}"
+            else
+              echo "⚠️ Could not retrieve RustDesk ID automatically"
+              echo "RUSTDESK_ID=Check_Logs" >> $GITHUB_ENV
+            fi
+          fi
+
+      - name: 🔓 Allow this session IP on the GCP proxy
+        if: github.event.inputs.openwrt_exit == 'true' && github.event.inputs.gcp_egress == 'true'
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          chmod +x scripts/allow-gcp-firewall.sh
+          ./scripts/allow-gcp-firewall.sh
+
+      - name: 🧭 Boot OpenWrt exit (Safari/Chrome via localhost proxy)
+        if: github.event.inputs.openwrt_exit == 'true'
+        env:
+          GCP_PROXY_HOST: ${{ github.event.inputs.gcp_egress == 'true' && secrets.GCP_PROXY_HOST || '' }}
+          GCP_PROXY_PORT: ${{ github.event.inputs.gcp_egress == 'true' && secrets.GCP_PROXY_PORT || '' }}
+          GCP_PROXY_USER: ${{ github.event.inputs.gcp_egress == 'true' && secrets.GCP_PROXY_USER || '' }}
+          GCP_PROXY_PASS: ${{ github.event.inputs.gcp_egress == 'true' && secrets.GCP_PROXY_PASS || '' }}
+          WG_CLIENT_SLOTS_B64: ${{ github.event.inputs.gcp_egress == 'true' && secrets.WG_CLIENT_SLOTS_B64 || '' }}
+          WG_SERVER_PUBLIC_KEY: ${{ github.event.inputs.gcp_egress == 'true' && (github.event.inputs.gcp_geo == 'us' && secrets.US_WG_SERVER_PUBLIC_KEY || secrets.WG_SERVER_PUBLIC_KEY) || '' }}
+          WG_ENDPOINT: ${{ github.event.inputs.gcp_geo == 'us' && (vars.US_WG_ENDPOINT || secrets.US_WG_ENDPOINT || '34.48.237.167') || '' }}
+          SOCKS5_HOST: ${{ secrets.SOCKS5_HOST || '' }}
+          SOCKS5_PORT: ${{ secrets.SOCKS5_PORT || '' }}
+          SOCKS5_USER: ${{ secrets.SOCKS5_USER || '' }}
+          SOCKS5_PASS: ${{ secrets.SOCKS5_PASS || '' }}
+        run: |
+          chmod +x scripts/setup-openwrt.sh
+          ./scripts/setup-openwrt.sh
+
+      - name: 💾 Save Infra & OpenWrt Cache
+        if: github.event.inputs.openwrt_exit == 'true' && steps.infra-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/cache
+          key: infra-${{ runner.os }}-${{ runner.arch }}-owrt24.10.0-rd1.5.3-v3
+
+      - name: 🛡️ Audit Stealth & Anti-Fingerprint (Trinity L4 + WunderDNS)
+        if: github.event.inputs.openwrt_exit == 'true'
+        run: |
+          chmod +x scripts/verify-stealth.sh
+          ./scripts/verify-stealth.sh
+
+      - name: 💾 Save Credentials (Private File)
+        run: |
+          mkdir -p credentials
+          
+          # Create file with ALL credentials (NOT displayed in logs)
+          cat > credentials/connection-info.txt << EOF
+          ════════════════════════════════════════════════════════════
+                    GITHUB MAC REMOTE - CREDENTIALS
+          ════════════════════════════════════════════════════════════
+          
+          Started by: ${{ github.actor }}
+          Date/Time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
+          Run ID: ${{ github.run_id }}
+          
+          ────────────────────────────────────────────────────────────
+          🌐 Network Information:
+          ────────────────────────────────────────────────────────────
+          
+            Public IP:  ${{ env.CURRENT_IP }}
+            Location:   ${{ env.IP_CITY }}, ${{ env.IP_COUNTRY }}
+            Provider:   ${{ env.IP_ORG }}
+            WARP VPN:   ${{ env.WARP_ENABLED || 'false' }}
+            OpenWrt:    ${{ env.OPENWRT_ENABLED || 'false' }}
+            OpenWrt IP: ${{ env.OPENWRT_EGRESS_IP || 'n/a' }}
+            Upstream:   ${{ env.OPENWRT_UPSTREAM || 'direct-azure' }}
+            HTTP proxy: ${{ env.OPENWRT_PROXY || 'n/a' }}
+            SOCKS5:     ${{ env.OPENWRT_SOCKS || 'n/a' }}
+          
+          BlackBird (paste this, type HTTP, no user/pass):
+            http://127.0.0.1:13128
+          
+          ────────────────────────────────────────────────────────────
+          🦀 RustDesk Credentials (use these to connect):
+          ────────────────────────────────────────────────────────────
+          
+            ID:       ${{ env.RUSTDESK_ID }}
+            Password: ${{ env.RUSTDESK_PASSWORD }}
+          
+          ────────────────────────────────────────────────────────────
+          🍎 macOS Admin Credentials:
+          ────────────────────────────────────────────────────────────
+          
+            User:     ${{ env.MAC_USER }}
+            Password: ${{ env.MAC_PASSWORD }}
+          
+            Use these credentials for:
+            • System Settings authentication
+            • Privacy & Security permissions (Input Monitoring, etc.)
+            • Installing apps that require admin
+            • Parsec permissions setup
+          
+          ────────────────────────────────────────────────────────────
+          📖 How to Connect:
+          ────────────────────────────────────────────────────────────
+          
+          1. Download RustDesk from: https://rustdesk.com/download
+          2. Install and open RustDesk on your computer
+          3. Enter the RustDesk ID shown above
+          4. Enter the RustDesk password shown above
+          5. Click Connect!
+          
+          ────────────────────────────────────────────────────────────
+          🎮 Optional: Parsec is also installed!
+          ────────────────────────────────────────────────────────────
+          
+          If you prefer Parsec for lower latency:
+          1. Connect via RustDesk first
+          2. Open Parsec from Applications
+          3. Log in with your Parsec account
+          4. When prompted for permissions, use macOS password above
+          5. Enable hosting and connect from your other device
+          
+          ════════════════════════════════════════════════════════════
+          ⚠️  WARNING: This file contains sensitive credentials.
+              Do not share with others.
+          ════════════════════════════════════════════════════════════
+          EOF
+
+      - name: 📦 Upload Credentials Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          # Artifact name includes the user who started it for identification
+          name: credentials-${{ github.actor }}-${{ github.run_id }}
+          path: credentials/
+          retention-days: 1
+
+      - name: 📋 Connection Instructions
+        run: |
+          echo ""
+          echo "╔══════════════════════════════════════════════════════════════════╗"
+          echo "║              🦀 GITHUB MAC REMOTE - READY                        ║"
+          echo "╚══════════════════════════════════════════════════════════════════╝"
+          echo ""
+          echo "👤 Session started by: ${{ github.actor }}"
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "🌐 Public IP: ${{ env.CURRENT_IP }}"
+          echo "📍 Location: ${{ env.IP_CITY }}, ${{ env.IP_COUNTRY }}"
+          if [ "${{ env.WARP_ENABLED }}" = "true" ]; then
+            echo "🔒 VPN: Cloudflare WARP (Unique IP Enabled)"
+          fi
+          if [ "${{ env.OPENWRT_ENABLED }}" = "true" ]; then
+            echo "🧭 OpenWrt exit: ${{ env.OPENWRT_EGRESS_IP }} via ${{ env.OPENWRT_PROXY }}"
+            echo "   Browser-only proxy: set http://${{ env.OPENWRT_PROXY }} inside BlackBird (macOS system proxy OFF)."
+          fi
+          if [ "${{ env.IP_IS_DUPLICATE }}" = "true" ]; then
+            echo "⚠️  WARNING: This IP was previously used!"
+          fi
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "🍎 macOS User: ${{ env.MAC_USER }}"
+          echo "🔐 macOS Password: ████████████ (in artifact)"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "🔑 RustDesk ID: ${{ env.RUSTDESK_ID }}"
+          echo "🔐 RustDesk Password: ████████████ (in artifact)"
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "📥 HOW TO GET ALL PASSWORDS:"
+          echo ""
+          echo "   1. Go to the 'Summary' tab of this workflow"
+          echo "   2. Download artifact: credentials-${{ github.actor }}-${{ github.run_id }}"
+          echo "   3. Open the connection-info.txt file"
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "📖 How to connect:"
+          echo ""
+          echo "   1. Download RustDesk: https://rustdesk.com/download"
+          echo "   2. Open RustDesk and enter ID: ${{ env.RUSTDESK_ID }}"
+          echo "   3. Enter the RustDesk password from the artifact"
+          echo "   4. Click Connect!"
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "🎮 Parsec is also installed! Use macOS password for permissions."
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo ""
+          echo "⏱️  Session active for ${{ env.SESSION_DURATION }} hour(s)"
+          echo ""
+          echo "🔒 SECURITY: Passwords are NOT displayed in logs."
+          echo "   Only you can download the artifact with credentials."
+          echo ""
+
+      - name: ⏱️ Keep Session Alive
+        run: |
+          chmod +x scripts/keep-alive.sh
+          
+          export DURATION_HOURS="${{ env.SESSION_DURATION }}"
+          ./scripts/keep-alive.sh
+
+      - name: 🧹 Cleanup GCP Firewall Rule
+        if: always() && github.event.inputs.openwrt_exit == 'true' && github.event.inputs.gcp_egress == 'true'
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          chmod +x scripts/cleanup-gcp-firewall.sh
+          ./scripts/cleanup-gcp-firewall.sh
+
+      - name: 💾 Save IP History Cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ip-history.json
+          key: ip-history-${{ github.repository_owner }}-${{ github.run_id }}

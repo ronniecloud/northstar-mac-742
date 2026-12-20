@@ -1,0 +1,75 @@
+name: RustDesk Auto-Retry Watchdog
+
+# Pool-keeper: maintains a pool of N queued macOS 26 "lottery tickets" while the
+# hosted runner pools are short on capacity. Queued jobs cost nothing; the first
+# ticket that gets picked becomes the live session, and the remaining queued
+# siblings get cancelled automatically so only one session burns minutes.
+#
+# Controls (Settings -> Secrets and variables -> Actions -> Variables):
+#   SESSION_AUTORETRY = "true"/"false"  -> master switch
+#   SESSION_POOL_SIZE = "1".."8"        -> tickets kept in the queue (default 5)
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  watchdog:
+    if: vars.SESSION_AUTORETRY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Keep the macOS 26 ticket pool topped up
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          POOL_SIZE: ${{ vars.SESSION_POOL_SIZE || '5' }}
+        run: |
+          set -eu
+          REPO="$GITHUB_REPOSITORY"
+          WANT="$(printf '%s' "$POOL_SIZE" | tr -dc '0-9')"
+          [ -n "$WANT" ] || WANT=5
+          [ "$WANT" -lt 1 ] && WANT=1
+          [ "$WANT" -gt 8 ] && WANT=8
+
+          QUEUED_IDS=$(gh run list --repo "$REPO" --workflow rustdesk-session.yml --limit 15 \
+            --json status,databaseId \
+            --jq '[.[] | select(.status == "queued") | .databaseId]')
+          LIVE=$(gh run list --repo "$REPO" --workflow rustdesk-session.yml --limit 15 \
+            --json status \
+            --jq '[.[] | select(.status == "in_progress")] | length')
+
+          if [ "$LIVE" -gt 0 ]; then
+            echo "A session is live - cancelling queued siblings so only one burns minutes."
+            echo "$QUEUED_IDS" | jq -r '.[]' | while read -r id; do
+              gh run cancel "$id" --repo "$REPO" >/dev/null 2>&1 || true
+              echo "CANCELLED $id"
+            done
+            exit 0
+          fi
+
+          ACTIVE=$(echo "$QUEUED_IDS" | jq 'length')
+          echo "LIVE=0 QUEUED=$ACTIVE WANT=$WANT"
+          if [ "$ACTIVE" -ge "$WANT" ]; then
+            echo "Pool already topped up - idle."
+            exit 0
+          fi
+          NEEDED=$((WANT - ACTIVE))
+          echo "Dispatching $NEEDED extra ticket(s)."
+          i=0
+          while [ "$i" -lt "$NEEDED" ]; do
+            gh workflow run rustdesk-session.yml --repo "$REPO" \
+              -f duration=6 \
+              -f macos_version=26 \
+              -f runner_size=standard \
+              -f unique_ip=false \
+              -f openwrt_exit=true \
+              -f gcp_egress=true \
+              -f gcp_geo=${{ vars.GCP_GEO || 'br' }}
+            i=$((i+1))
+            sleep 5
+          done
+          echo "POOL_TOPPED_UP +$NEEDED"
